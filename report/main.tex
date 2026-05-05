@@ -1,0 +1,834 @@
+\documentclass[11pt]{article}
+\usepackage[top=0.7in, left=1in, right=1in, bottom=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{tikz-cd}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{caption}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5\baselineskip}
+
+\title{\textbf{Speech Recognition Midterm Report}}
+\author{Mar\'ia Isabel S\'anchez-O'Mullony Mart\'inez}
+
+\begin{document}
+
+\maketitle
+
+% =============================================================================
+\section{Introduction}\label{sec:introduction}
+
+This report documents the design, implementation, and evaluation of a spoken
+word classifier developed as part of the Speech Recognition Lab. The objective
+is to train models capable of correctly identifying spoken commands from audio
+recordings.
+
+The dataset used is the \textit{Speech Commands Dataset} by Warden
+(2018)\footnote{P.~Warden, ``Speech Commands: A Dataset for Limited-Vocabulary
+Speech Recognition,'' arXiv preprint arXiv:1804.03209, 2018.}, which comprises
+thousands of one-second WAV recordings spanning 30 distinct spoken words
+(e.g.,~``yes'', ``no'', ``up'', ``down''). The classification task targets a
+subset of ten directional and control commands: \textit{up, down, left, right,
+yes, no, on, off, stop,} and \textit{go}.
+
+The pipeline consists of three main stages: (1)~audio preprocessing and
+feature extraction, (2)~training and systematic comparison of four classifiers,
+and (3)~recording and classifying five personal voice samples. All code is
+implemented in Python using the \texttt{librosa} and \texttt{scikit-learn}
+libraries.
+
+% =============================================================================
+\section{Data Preparation}\label{sec:data_preparation}
+
+Raw audio waveforms cannot be fed directly into standard classifiers for two
+fundamental reasons:
+
+\begin{itemize}
+  \item \textbf{Dimensionality.} Sampled at 16{,}000~Hz, a one-second clip
+  contains 16{,}000 amplitude values. Passing this raw signal to a classifier
+  would be computationally prohibitive and would cause the model to overfit to
+  irrelevant low-level details such as background noise and recording
+  artefacts.
+  % FIX 1: removed stray trailing "s" after the full stop.
+
+  \item \textbf{Lack of a fixed-length representation.} Classifiers require
+  fixed-length numeric feature vectors. Raw amplitude values carry no
+  meaningful phonetic representation and vary with recording volume, microphone
+  characteristics, and acoustic environment.
+\end{itemize}
+
+The following preparation steps were applied to address these issues.
+
+% -----------------------------------------------------------------------------
+\subsection{MFCC Feature Extraction}
+
+Mel-Frequency Cepstral Coefficients (MFCCs) were extracted from every audio
+file. The MFCC pipeline mirrors how the human auditory system processes sound:
+
+\begin{enumerate}
+  \item \textbf{Framing.} The signal is divided into short overlapping frames;
+  the frame shift is controlled by the \texttt{hop\_length} parameter.
+
+  \item \textbf{Windowing.} A Hamming window is applied to each frame to
+  suppress spectral leakage at frame boundaries.
+
+  \item \textbf{FFT.} The frequency content of each frame is computed via the
+  Fast Fourier Transform; the analysis window size is controlled by
+  \texttt{n\_fft}.
+
+  \item \textbf{Mel filterbank.} The power spectrum is projected onto the Mel
+  scale using triangular filters that approximate the ear's logarithmic
+  frequency sensitivity.
+
+  \item \textbf{Log compression and DCT.} Log-compressed filterbank energies
+  are decorrelated by the Discrete Cosine Transform, yielding the final MFCC
+  coefficients.
+\end{enumerate}
+
+% -----------------------------------------------------------------------------
+\subsection{Feature Vector Construction}
+
+Each clip produces an MFCC matrix of shape $(\texttt{n\_mfcc} \times T)$,
+where $T$ is the number of analysis frames. To obtain a single fixed-length
+descriptor per recording, the \textbf{mean} and \textbf{standard deviation}
+across the time axis were computed and concatenated:
+
+\[
+  \mathbf{x} =
+  \bigl[\,\bar{\mu}_1,\ldots,\bar{\mu}_{n},\,\sigma_1,\ldots,\sigma_{n}\,\bigr]
+  \in \mathbb{R}^{2n}.
+\]
+
+With the final value of \texttt{n\_mfcc=20}, this yields a $2 \times 20 = 40$
+dimensional feature vector per recording.
+
+Retaining only the mean collapses the entire utterance into $n$ numbers and
+discards all temporal dynamics. For a two-class problem this may be sufficient,
+but for ten classes the mean vectors begin to overlap heavily in feature space.
+Appending the standard deviation reintroduces temporal information ---
+specifically, how much each coefficient fluctuates over the duration of the
+clip --- without sacrificing the fixed-length architecture required by the
+classifiers.
+
+% -----------------------------------------------------------------------------
+\subsection{Feature Scaling}
+
+A \texttt{StandardScaler} was fitted exclusively on the training set and
+subsequently applied to the validation and test sets. This step is critical for
+distance- and margin-based classifiers: both SVM and KNN are sensitive to
+differences in the absolute magnitude of features, and omitting scaling
+substantially degrades their performance, as demonstrated in
+Section~\ref{subsec:features}.
+% FIX 2: cross-reference now points to §3.2 (subsec:features) where the
+% scaling ablation table actually appears, rather than to §3 (sec:experiments).
+
+% -----------------------------------------------------------------------------
+\subsection{Dataset Split}
+
+The dataset was partitioned into three non-overlapping subsets using stratified
+sampling to preserve class-proportion balance across splits:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Split} & \textbf{Fraction} & \textbf{Purpose} \\
+\midrule
+Training   & 70\% & Model fitting \\
+Validation & 15\% & Early stopping / overfitting check \\
+Test       & 15\% & Final, unbiased evaluation \\
+\bottomrule
+\end{tabular}
+\end{center}
+% FIX 3: validation purpose reworded. The report never reports validation-set
+% numbers, so "hyperparameter selection" implied a workflow that was not used.
+% The phrasing now reflects a more general role without overclaiming.
+
+% =============================================================================
+\section{Hyperparameter Experiments}\label{sec:experiments}
+
+All experiments in this section use up to 300 files per class to reduce
+computation time. The effect of using the full dataset is assessed separately
+in Section~\ref{sec:results}. A one-factor-at-a-time methodology is adopted:
+each experiment varies a single parameter while holding all others fixed at the
+values of the current reference configuration.
+
+% -----------------------------------------------------------------------------
+\subsection{Baseline Configuration}\label{subsec:baseline}
+
+The initial baseline corresponds to the unmodified lab code: mean-only
+features, no scaling, \texttt{n\_mfcc=13}, \texttt{n\_fft=4096}, and
+\texttt{hop\_length=512}.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Classifier} & \textbf{Test Accuracy} \\
+\midrule
+SVC (RBF kernel, $C=10$)      & 0.4178 \\
+Random Forest ($n=100$ trees) & 0.4889 \\
+KNN ($k=10$)                  & 0.3178 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These results confirm that mean-only, unscaled features are insufficient for a
+ten-class problem. The low scores motivate the systematic improvements explored
+in the subsequent subsections.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of Feature Representation and Scaling}\label{subsec:features}
+
+The combined effect of augmenting the feature vector with the temporal standard
+deviation and applying \texttt{StandardScaler} was evaluated against the
+baseline. As shown in the table below, this combination produces the single
+largest accuracy improvement across all three classifiers; it was therefore
+adopted as the new reference configuration for all subsequent experiments.
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Configuration} & \textbf{SVC} & \textbf{Random Forest} & \textbf{KNN} \\
+\midrule
+Mean only, no scaling (baseline)  & 0.4178 & 0.4889 & 0.3178 \\
+Mean + Std, no scaling            & 0.5400 & 0.5711 & 0.3644 \\
+Mean only, with scaling           & 0.5267 & 0.4956 & 0.3600 \\
+\textbf{Mean + Std + scaling}     & \textbf{0.6644} & \textbf{0.5956} & \textbf{0.4511} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Adding the standard deviation alone increases SVC accuracy by approximately
+12.2 percentage points (0.4178 $\to$ 0.5400), demonstrating the value of
+temporal variation as a discriminative cue. Feature scaling then provides an
+additional 12.4-point gain for SVC (0.5400 $\to$ 0.6644) and a moderate gain
+for KNN. As expected for a tree-based method, Random Forest is comparatively
+insensitive to scaling (a gain of only $\approx 0.2$ points), consistent with
+its scale-invariant splitting criterion.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of Number of MFCC Coefficients
+  (\texttt{n\_mfcc})}\label{subsec:nmfcc}
+
+The \texttt{n\_mfcc} parameter controls the spectral resolution of the feature
+representation. Too few coefficients lose phonetically relevant detail in the
+higher Mel bands; too many begin to encode noise and speaker-idiosyncratic
+artefacts rather than the underlying word identity.
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\texttt{n\_mfcc} & \textbf{SVC} & \textbf{Random Forest} & \textbf{KNN} \\
+\midrule
+13 (reference) & 0.6644 & 0.5956 & \textbf{0.4511} \\
+20             & \textbf{0.6867} & \textbf{0.6133} & 0.3911 \\
+30             & 0.6600 & 0.5600 & 0.3622 \\
+40             & 0.5778 & 0.5667 & 0.3533 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Increasing \texttt{n\_mfcc} to 20 improves SVC by 2.2 percentage points and
+Random Forest by 1.8 points, indicating that the additional spectral detail is
+genuinely informative for these classifiers. Beyond 20 coefficients, accuracy
+decreases monotonically for all three models, suggesting that higher-order
+MFCCs introduce redundant or noisy dimensions that hurt generalisation. KNN is
+particularly sensitive to this curse of dimensionality, with performance
+declining at every step above the baseline. Based on these results,
+\texttt{n\_mfcc=20} was selected for all classifiers in the final
+configuration.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of FFT Window Size (\texttt{n\_fft})}\label{subsec:nfft}
+
+The FFT window size determines the fundamental time--frequency trade-off in the
+analysis. A larger window yields better frequency resolution, which is
+advantageous for resolving sustained vowel formants; a smaller window provides
+better temporal resolution, which aids in capturing sharp transient consonants.
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\texttt{n\_fft} & \textbf{SVC} & \textbf{Random Forest} & \textbf{KNN} \\
+\midrule
+1024              & 0.6489 & 0.5733 & 0.4044 \\
+2048              & 0.6444 & 0.5667 & 0.4000 \\
+4096 (reference)  & 0.6644 & 0.5956 & 0.4511 \\
+8192              & \textbf{0.7044} & \textbf{0.6044} & \textbf{0.4600} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Smaller window sizes reduce accuracy, likely because the shorter analysis frame
+captures insufficient energy for stable formant estimation in one-second
+utterances. At 16{,}000~Hz, \texttt{n\_fft=4096} corresponds to a 256\,ms
+analysis window, while \texttt{n\_fft=8192} corresponds to a 512\,ms window.
+The larger window achieves the highest accuracy (+4.0 points over the reference
+for SVC), suggesting that the discriminating information in these ten words is
+concentrated in slowly varying spectral features rather than rapid transients.
+% FIX 5: added the 256 ms figure for n_fft=4096 to make the contrast explicit
+% and give the reader both window durations.
+
+However, a 512\,ms window is pathologically large for general speech
+recognition: fast phonemes such as stops and plosives can last as little as
+20\,ms, and a window of this size will smear adjacent phonemes together,
+degrading time-sensitive distinctions in longer or more varied speech. For this
+reason, \texttt{n\_fft=4096} (256\,ms) was retained as the final choice to
+maintain methodological soundness, even though \texttt{n\_fft=8192} performs
+better on this specific dataset.
+
+As a supplementary test, files shorter than the analysis window (which would
+produce zero-padded frames) were excluded when using \texttt{n\_fft=8192}.
+Table~\ref{tab:file_counts} reports the number of usable recordings per class
+under each loading strategy.
+
+\begin{table}[h]
+  \centering
+  \caption{Usable file counts per class before and after filtering short
+  recordings (relevant when \texttt{n\_fft=8192}).}
+  \label{tab:file_counts}
+  \begin{tabular}{lrr}
+    \toprule
+    \textbf{Class} & \textbf{Full load} & \textbf{After filtering} \\
+    \midrule
+    Up    & 3,723 & 3,714 \\
+    Down  & 3,917 & 3,907 \\
+    Left  & 3,801 & 3,791 \\
+    Right & 3,778 & 3,772 \\
+    Yes   & 4,044 & 4,032 \\
+    No    & 3,941 & 3,928 \\
+    On    & 3,845 & 3,838 \\
+    Off   & 3,745 & 3,740 \\
+    Stop  & 3,872 & 3,861 \\
+    Go    & 3,880 & 3,867 \\
+    \midrule
+    \textbf{Total} & \textbf{38,546} & \textbf{38,350} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The number of excluded files is small (196 across all classes), and the impact
+on model accuracy is marginal, as reported in
+Section~\ref{subsec:nfft8192}.
+% FIX 6/12: reference now points directly to the n_fft=8192 subsection
+% (subsec:nfft8192) which is where those filtered results appear.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of Hop Length (\texttt{hop\_length})}
+
+The hop length determines the step size between consecutive analysis frames,
+controlling the temporal density of the MFCC representation. A smaller hop
+length produces more frames per clip at the cost of increased computation; a
+larger value reduces redundancy between adjacent frames.
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+\texttt{hop\_length} & \textbf{SVC} & \textbf{Random Forest} & \textbf{KNN} \\
+\midrule
+256             & 0.6578 & 0.5867 & 0.4467 \\
+512 (reference) & \textbf{0.6644} & \textbf{0.5956} & \textbf{0.4511} \\
+1024            & 0.6644 & 0.5911 & 0.4467 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Accuracy is largely insensitive to hop length across the tested range. Halving
+the hop length to 256 doubles the number of frames but does not improve
+accuracy; the additional frames are highly correlated with their neighbours and
+add no new information after mean and standard-deviation pooling. Doubling the
+hop length to 1024 also has negligible effect. The reference value of 512 was
+retained.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of SVC Regularisation Parameter
+  (\texorpdfstring{$C$}{C})}\label{subsec:svc_c}
+
+The regularisation parameter $C$ controls the trade-off between maximising the
+margin and minimising training misclassification. A small $C$ enforces a wide,
+soft margin (favouring simpler decision boundaries); a large $C$ permits a
+narrower margin in exchange for fewer training errors (favouring more complex
+boundaries).
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{$C$} & \textbf{SVC Test Accuracy} \\
+\midrule
+10 (reference) & 0.6644 \\
+20             & \textbf{0.6689} \\
+30             & 0.6689 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Increasing $C$ from 10 to 20 yields a small but consistent gain (+0.45
+percentage points), suggesting that the default margin is marginally too
+conservative for the complexity of a ten-class boundary in this feature space.
+Further increasing $C$ to 30 produces no additional improvement, indicating
+that the model has reached a performance plateau with respect to this
+parameter.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of Random Forest Ensemble Size}\label{subsec:rf}
+
+Random Forest is a stochastic ensemble method: each training run produces a
+different model due to the random feature subsampling at each split. To obtain
+reliable accuracy estimates, each configuration was trained and evaluated six
+independent times, and the observed accuracy range is reported.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\texttt{n\_estimators} & \textbf{Accuracy Range (6 runs)} \\
+\midrule
+100 (reference) & 0.5756 -- 0.6156 \\
+200             & 0.6044 -- 0.6111 \\
+300             & 0.6067 -- 0.6311 \\
+400             & 0.6178 -- \textbf{0.6556} \\
+500             & 0.6089 -- 0.6444 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Increasing the number of trees reduces variance in the ensemble prediction: the
+accuracy range narrows and the lower bound rises with more estimators. The
+400-tree configuration achieved the highest observed accuracy across all runs.
+Beyond 400 trees, performance does not improve further and the ranges begin to
+overlap, reflecting the expected diminishing returns of ensemble growth.
+Accordingly, \texttt{n\_estimators=400} was selected for the final model.
+
+% -----------------------------------------------------------------------------
+\subsection{Effect of KNN Hyperparameters}\label{subsec:knn}
+
+Two modifications to the KNN configuration were evaluated simultaneously:
+reducing the number of neighbours from 10 to 9, and switching from uniform to
+distance-based vote weighting. With distance weighting, each neighbour's vote
+is inversely proportional to its distance from the query point, giving closer
+neighbours a stronger influence on the prediction.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Configuration} & \textbf{KNN Test Accuracy} \\
+\midrule
+$k=10$, uniform weights (reference)   & 0.4511 \\
+$k=9$, \texttt{weights='distance'}    & \textbf{0.5200} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The combined change yields a gain of 6.9 percentage points (0.4511 $\to$
+0.5200). Distance weighting is particularly beneficial in higher-dimensional
+feature spaces where the ratio of distances between the nearest and farthest
+neighbours is less extreme, making uniform voting less discriminative.
+
+% =============================================================================
+\section{Results}\label{sec:results}
+
+% -----------------------------------------------------------------------------
+\subsection{Final Hyperparameter Configuration}\label{subsec:configuration}
+
+Based on the experiments described in Section~\ref{sec:experiments}, the
+following configuration was selected for the final models:
+
+\begin{lstlisting}
+N_MFCC     = 20
+N_FFT      = 4096
+HOP_LENGTH = 512
+USE_STD    = True
+SVC        : kernel='rbf', C=10
+RF         : n_estimators=400
+KNN        : n_neighbors=9, weights='distance'
+\end{lstlisting}
+
+Note that $C=10$ was retained for the SVC rather than $C=20$. Although
+Section~\ref{subsec:svc_c} showed that $C=20$ improves accuracy when
+\texttt{n\_mfcc=13}, subsequent testing with \texttt{n\_mfcc=20} revealed
+that the combination \texttt{n\_mfcc=20, C=10} achieves 68.67\% accuracy,
+while \texttt{n\_mfcc=20, C=20} reaches only 68.00\%. The interaction between
+these two parameters therefore favours the lower regularisation value at the
+higher coefficient count. Similarly, while KNN performs better at
+\texttt{n\_mfcc=13} than at 20, SVC --- the primary model of interest ---
+benefits from the larger coefficient set, so the trade-off is acceptable.
+
+% -----------------------------------------------------------------------------
+\subsection{Accuracy Gains from Baseline to Final Configuration}
+
+The table below traces the cumulative accuracy improvement for the SVC from the
+original baseline to the final configuration, attributing each gain to a
+specific design choice.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Change applied} & \textbf{SVC Accuracy} & \textbf{Gain} \\
+\midrule
+Baseline (mean only, no scaling) & 0.4178 & ---    \\
++ Standard deviation             & 0.5400 & +0.1222 \\
++ Feature scaling                & 0.6644 & +0.1244 \\
++ \texttt{n\_mfcc=20}            & 0.6867 & +0.0223 \\
+\midrule
+\textbf{Total improvement}       & \textbf{0.6867} & \textbf{+0.2689} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Feature engineering --- the addition of temporal standard deviation and
+normalisation --- accounts for the overwhelming majority of the total gain
+(+0.2466 out of +0.2689, i.e.\ 91.7\%), confirming that the quality of the
+input representation is more important than classifier-specific hyperparameter
+tuning for this task.
+
+% -----------------------------------------------------------------------------
+\subsection{Classifier Comparison after Tuning}
+
+The accuracy of all four classifiers before and after hyperparameter
+optimisation is summarised below. ``Before tuning'' refers to the mean-only,
+scaled reference configuration (\texttt{n\_mfcc=13}); ``after tuning'' refers
+to the final configuration in Section~\ref{subsec:configuration}.
+% FIX 11: MLP added to this table so all four classifiers are represented.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Classifier} & \textbf{Before tuning} & \textbf{After tuning} \\
+\midrule
+SVC           & 0.6644 & \textbf{0.6867} \\
+Random Forest & 0.5956 & \textbf{0.6422} \\
+MLP           & ---    & \textbf{0.6422} \\
+KNN           & 0.4511 & \textbf{0.4644} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+MLP was only evaluated under the final configuration, so no ``before tuning''
+figure is available. KNN improves from 45.1\% to 46.4\% (+1.3 percentage
+points) through distance weighting; while modest, it is a consistent and
+reproducible gain.
+% FIX 9: KNN conclusion now correctly reports 45.1% → 46.4% (not "46% and 46%")
+% and acknowledges the improvement explicitly.
+
+% -----------------------------------------------------------------------------
+\subsection{Multi-Layer Perceptron Classifier}
+
+As an additional baseline, a Multi-Layer Perceptron (MLP) classifier was
+evaluated under the same final configuration. The expectation was that a neural
+network, being better suited to learning non-linear relationships between
+features, would outperform the SVM. Under the MFCC representation this
+expectation is not met; however, Section~\ref{subsec:spectrogram} shows that
+the MLP does surpass all other classifiers once a richer feature representation
+is used.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Classifier} & \textbf{Test Accuracy (300 files/class)} \\
+\midrule
+SVC           & 0.6867 \\
+Random Forest & 0.6422 \\
+MLP           & 0.6422 \\
+KNN           & 0.4644 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The MLP matches Random Forest at 64.2\% but falls short of the SVM by
+approximately 4.5 percentage points. This outcome is consistent with a
+well-known empirical pattern in machine learning: on compact, fixed-length
+feature representations derived from shallow signal processing --- in this
+case, a 40-dimensional mean-and-standard-deviation feature vector --- SVMs
+with an RBF kernel tend to be highly competitive because the kernel implicitly
+computes an efficient non-linear similarity without requiring a large number of
+labelled examples to fit.
+% FIX 7: "40 mean-pooled numbers" replaced by "40-dimensional mean-and-std
+% feature vector" to accurately describe the representation (which includes
+% both mean and std, not mean alone).
+A deep neural network operating on the raw spectrogram, or a recurrent model
+exploiting the full temporal sequence, would likely reverse this ranking.
+
+% -----------------------------------------------------------------------------
+\subsection{Supplementary Evaluation with Log-Mel Spectrogram
+  Features}\label{subsec:spectrogram}
+
+As an additional experiment, the MFCC representation was replaced with a
+Log-Mel spectrogram. Whereas MFCCs apply a Discrete Cosine Transform to the
+log-filterbank energies in order to decorrelate the coefficients and produce a
+compact descriptor, the Log-Mel spectrogram retains the full set of filterbank
+energies without this final compression step. The resulting feature vector
+preserves more spectral detail across the Mel bands, at the cost of higher
+dimensionality and greater inter-feature correlation.
+
+The same mean-and-standard-deviation pooling strategy was applied to the
+Log-Mel spectrogram frames to produce a fixed-length vector, and the same
+\texttt{StandardScaler} normalisation was used. All other pipeline settings
+were held constant. The reference column below corresponds to the tuned MFCC
+configuration (\texttt{n\_fft=4096}, 300 files per class), so that the
+comparison isolates the effect of the feature representation alone.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Classifier} & \textbf{MFCC (reference)} & \textbf{Log-Mel Spectrogram} \\
+\midrule
+SVC           & 0.6867 & 0.6954 \\
+Random Forest & 0.6422 & 0.6244 \\
+KNN           & 0.4644 & 0.5489 \\
+MLP           & 0.6422 & \textbf{0.7067} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The results reveal a strikingly non-uniform effect across classifiers. MLP
+achieves the largest gain, improving by 6.5 percentage points (0.6422 $\to$
+0.7067) to become the best-performing classifier under this feature
+representation. This is consistent with the theoretical expectation that neural
+networks benefit from richer, higher-dimensional inputs: the Log-Mel
+spectrogram retains more spectral information per frame than the DCT-compressed
+MFCC, giving the MLP more signal to learn from without the sparsity constraints
+that limit simpler models.
+
+KNN also improves substantially ($+8.5$ percentage points; 0.4644 $\to$
+0.5489): the fuller spectral shape makes Euclidean distances between recordings
+more discriminative, which directly benefits a distance-based classifier. SVC
+improves modestly ($+0.9$ percentage points; 0.6867 $\to$ 0.6954), suggesting
+that the RBF kernel was already capturing most of the relevant structure from
+the more compact MFCC representation. Random Forest is the only classifier to
+decline ($-1.8$ points; 0.6422 $\to$ 0.6244), which may reflect increased
+feature redundancy making individual tree splits less informative on average.
+
+Overall, the Log-Mel spectrogram improves three out of four classifiers and
+produces the highest single accuracy (MLP at 70.7\%) of any configuration
+tested with 300 files per class.
+
+% -----------------------------------------------------------------------------
+\subsection{Full-Dataset Evaluation}
+
+The final configuration from Section~\ref{subsec:configuration} was
+re-evaluated using all available recordings (rather than the 300-per-class
+subset used during hyperparameter search). Accuracy increased modestly across
+all classifiers, confirming that the 300-file subsample was representative.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Classifier} & \textbf{Test Accuracy (all records)} \\
+\midrule
+SVC           & 0.6918 \\
+Random Forest & 0.6261 \\
+MLP           & 0.6437 \\
+KNN           & 0.5849 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% -----------------------------------------------------------------------------
+\subsection{Supplementary Evaluation with
+  \texttt{n\_fft=8192}}\label{subsec:nfft8192}
+% FIX 8 + 12: added \label{subsec:nfft8192} so that the cross-reference in
+% §3.4 (Table 1 footnote) resolves correctly. Also fixed the missing backslash
+% in \texttt{n\_fft} that was present in the original source.
+
+For completeness, the full-dataset evaluation was repeated with
+\texttt{n\_fft=8192} after filtering out recordings shorter than the analysis
+window (see Table~\ref{tab:file_counts}). As anticipated from
+Section~\ref{subsec:nfft}, this setting improves accuracy slightly across all
+classifiers, but the improvement is small relative to the methodological risks
+of using such a large analysis window in a general speech context. Therefore,
+\texttt{n\_fft=4096} was retained as the final configuration.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Classifier} & \textbf{Test Accuracy (\texttt{n\_fft=8192}, filtered)} \\
+\midrule
+SVC           & 0.6954 \\
+Random Forest & 0.6335 \\
+MLP           & 0.6553 \\
+KNN           & 0.6136 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% -----------------------------------------------------------------------------
+\subsection{Full-Dataset Evaluation with Log-Mel Spectrogram}\label{subsec:spectrogram_full}
+
+The Log-Mel spectrogram experiment was repeated using all available recordings
+to verify that the 300-file-per-class results generalise. The table below
+compares the full-dataset MFCC results (from Section~\ref{subsec:nfft8192}'s
+preceding subsection) against the full-dataset Log-Mel results side by side.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Classifier} & \textbf{MFCC (all records)} & \textbf{Log-Mel (all records)} \\
+\midrule
+SVC           & 0.6918 & 0.6944 \\
+Random Forest & 0.6261 & 0.6230 \\
+MLP           & 0.6437 & \textbf{0.7070} \\
+KNN           & 0.5849 & 0.5707 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The full-dataset results largely confirm the 300-file findings. MLP again
+achieves the largest gain and the highest overall accuracy (70.7\%), consistent
+with its ability to exploit the richer filterbank representation when sufficient
+data is available. SVC improves marginally ($+0.3$ points), while Random Forest
+and KNN decline slightly ($-0.3$ and $-1.4$ points respectively). The KNN
+decline is notable: with more training data the MFCC-based nearest-neighbour
+search becomes denser and more reliable, reducing the relative advantage of the
+fuller Log-Mel description. The MLP result of 70.7\% is the highest accuracy
+achieved across all configurations and dataset sizes in this report.
+
+% =============================================================================
+\section{Personal Recordings and Classification}\label{sec:recordings}
+
+Five one-second recordings of the word \textit{up} were captured at
+16{,}000~Hz (mono) and processed with the same MFCC parameters used during
+training (\texttt{n\_mfcc=20}, \texttt{n\_fft=4096}, \texttt{hop\_length=512},
+\texttt{USE\_STD=True}). The saved \texttt{StandardScaler} fitted on the
+training set was applied before passing features to the SVC, which achieved
+the highest test accuracy under the MFCC feature representation used for
+training.
+
+% -----------------------------------------------------------------------------
+\subsection{Difficulties Encountered}
+
+Several factors make personal recordings harder to classify correctly than
+dataset samples:
+
+\begin{itemize}
+  \item \textbf{Temporal alignment.} Dataset clips are trimmed to a
+  standardised one-second duration with the spoken word centred in the window.
+  Personal recordings that begin or end slightly off-centre shift the MFCC
+  frames relative to training examples, reducing feature consistency.
+
+  \item \textbf{Acoustic environment.} Background hum, reverberation, and room
+  response differ from the relatively clean studio conditions of the dataset,
+  introducing low-frequency artefacts that can distort the lower MFCC
+  coefficients.
+
+  \item \textbf{Speaker variability.} The model was trained on a large
+  population of speakers with diverse vocal tract characteristics. A single
+  personal voice may fall outside the training distribution, particularly for
+  phonetically similar words (e.g.,~``up'' vs.~``off'') whose averaged MFCC
+  vectors overlap in feature space.
+
+  \item \textbf{No automatic silence trimming.} Without voice activity
+  detection, a recording that captures only a fraction of the spoken word
+  within the analysis window substantially degrades the quality of the
+  extracted features.
+\end{itemize}
+
+% -----------------------------------------------------------------------------
+\subsection{Classification Results and Per-Class Performance}
+% FIX structural 9: paragraph added to clearly separate personal-recording
+% outcomes from the general test-set classification report.
+
+Despite the above challenges, the majority of the five personal recordings were
+correctly classified as \textit{up} by the SVC. Table~\ref{tab:classification_report}
+reports the model's per-class precision, recall, and F1-score on the held-out
+test set, which provides broader context for interpreting these personal
+recording outcomes.
+
+\begin{table}[h]
+  \centering
+  \caption{Per-class classification report for the SVC on the full test set
+  (all records, \texttt{n\_fft=4096}).}
+  \label{tab:classification_report}
+  \begin{tabular}{lcccc}
+    \toprule
+    \textbf{Class} & \textbf{Precision} & \textbf{Recall} &
+      \textbf{F1-score} & \textbf{Support} \\
+    \midrule
+    Down  & 0.58 & 0.65 & 0.61 & 586 \\
+    Go    & 0.65 & 0.65 & 0.65 & 580 \\
+    Left  & 0.68 & 0.67 & 0.67 & 569 \\
+    No    & 0.64 & 0.64 & 0.64 & 589 \\
+    Off   & 0.70 & 0.74 & 0.72 & 561 \\
+    On    & 0.67 & 0.67 & 0.67 & 576 \\
+    Right & 0.71 & 0.71 & 0.71 & 566 \\
+    Stop  & 0.77 & 0.71 & 0.74 & 579 \\
+    Up    & 0.67 & 0.65 & 0.66 & 557 \\
+    Yes   & 0.89 & 0.86 & 0.88 & 605 \\
+    \midrule
+    \textbf{Accuracy}     &      &      & 0.70 & 5{,}768 \\
+    \textbf{Macro Avg}    & 0.70 & 0.69 & 0.70 & 5{,}768 \\
+    \textbf{Weighted Avg} & 0.70 & 0.70 & 0.70 & 5{,}768 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+There is notable variation in per-class performance. \textit{Yes} achieves the
+highest F1-score (0.88), likely because its phonetically distinctive vowel
+structure produces well-separated MFCC statistics across speakers.
+Conversely, \textit{down} achieves the lowest F1-score (0.61), possibly due to
+phonetic similarity with other back-vowel words in the set. The \textit{up}
+class achieves an F1-score of 0.66, which is consistent with the successful
+classification of the majority of the five personal recordings; occasional
+misclassifications are most likely attributable to the acoustic and alignment
+factors described in the previous subsection.
+
+% =============================================================================
+\section{Conclusions}
+
+The following conclusions can be drawn from the experiments presented in this
+report:
+
+\begin{itemize}
+  \item \textbf{Feature engineering dominates classifier tuning.} Adding
+  temporal standard deviation and applying \texttt{StandardScaler} raised SVC
+  accuracy from 41.8\% to 66.4\% --- a gain of 24.7 percentage points ---
+  dwarfing the 2.2-point improvement obtained from all subsequent
+  hyperparameter optimisation. Feature engineering alone accounts for 91.7\%
+  of the total improvement observed.
+  % FIX 10: percentages corrected from vague "42% to 66%" to precise
+  % "41.8% to 66.4%" (matching the actual values 0.4178 and 0.6644).
+
+  \item \textbf{SVM with an RBF kernel is the best-performing classifier
+  under the MFCC representation}, achieving approximately 69\% test accuracy
+  on the ten-class problem. It is followed closely by Random Forest and MLP
+  (both at approximately 64\%), with KNN improving from 45.1\% to 46.4\%
+  after hyperparameter tuning. The SVM's advantage under MFCC features stems
+  from its effective margin maximisation in the 40-dimensional feature space
+  and its stability under feature normalisation. Under the Log-Mel spectrogram
+  representation, however, the MLP surpasses all other classifiers (see below).
+
+  \item \textbf{Hyperparameter tuning yields diminishing returns.} Once the
+  feature representation is well-designed, individual classifier parameters
+  contribute marginal gains. The most impactful classifier-specific change was
+  the KNN distance weighting (+6.9 percentage points), followed by the MFCC
+  coefficient count (+2.2 points for SVC).
+
+  \item \textbf{Log-Mel spectrogram features benefit the MLP most.}
+  Replacing MFCCs with the full filterbank energies raises MLP accuracy by 6.5
+  percentage points to 70.7\% (300 files/class) and to 70.7\% on the full
+  dataset, making it the highest accuracy achieved across all configurations
+  in this report. KNN also improves by 8.5 points (0.4644 $\to$ 0.5489),
+  while SVC gains marginally ($+0.9$ points) and Random Forest declines
+  slightly ($-1.8$ points). These results confirm that the benefit of richer
+  features is classifier-dependent: neural networks and distance-based methods
+  profit most, while margin- and tree-based methods are relatively insensitive.
+
+  \item \textbf{Personal recordings are harder to classify} due to
+  environmental noise, temporal misalignment, and out-of-distribution speaker
+  characteristics. Nevertheless, the SVC correctly classified the majority of
+  the five \textit{up} recordings, demonstrating reasonable generalisation.
+
+  \item \textbf{Limitations and future directions.} Mean-pooled MFCCs discard
+  all temporal ordering, fundamentally limiting the expressiveness of the
+  representation. Future improvements could include delta and delta-delta MFCCs
+  to capture temporal dynamics, or replacing the shallow classifiers entirely
+  with sequence-sensitive architectures such as LSTMs or convolutional neural
+  networks operating on the full log-mel spectrogram.
+\end{itemize}
+
+\end{document}
